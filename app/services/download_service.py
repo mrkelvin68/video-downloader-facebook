@@ -259,12 +259,15 @@ class DownloadService:
                     source_url,
                 ])
                 attempt_number = 1
+                cookie_status = str(cookie_info.get("cookie_status", "COOKIE_NOT_CONFIGURED"))
                 log_download(
                     "Starting download: "
-                    f"video_code={video['video_code']}, platform={provider_name}, "
+                    f"stage=start, video_code={video['video_code']}, platform={provider_name}, "
                     f"video_id={external_id}, extractor={provider_name}, "
-                    f"yt_dlp={yt_dlp_ver}, cookies_configured={cookies_configured}, "
-                    f"cookies_file_found={cookies_file_found}, cookies_applied={cookies_applied}, "
+                    f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
+                    f"cookies_configured={cookies_configured}, "
+                    f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
+                    f"cookies_applied={cookies_applied}, "
                     f"attempt_number={attempt_number}, strategy=canonical_url, url={source_url}"
                 )
 
@@ -303,29 +306,49 @@ class DownloadService:
                     and provider.platform == VideoPlatform.FACEBOOK
                     and self._is_facebook_extractor_failure(initial_reason)
                 )
-                if facebook_extractor_failure and self._facebook_redirects_to_login(
-                    f"https://m.facebook.com/watch/?v={external_id}&_rdr"
-                ):
-                    raise DownloadError(
-                        "Facebook yêu cầu đăng nhập cho URL này; không tự động đọc cookie hoặc thông tin đăng nhập từ trình duyệt.",
-                        category="FACEBOOK_AUTH_REQUIRED",
-                        retryable=False,
+                if facebook_extractor_failure and cookies_applied:
+                    attempt_number = 2
+                    cookies_applied = False
+                    log_download(
+                        "Retrying Facebook download without cookies (extractor failure on authenticated attempt): "
+                        f"stage=retry_fallback, video_code={video['video_code']}, platform={provider_name}, "
+                        f"video_id={external_id}, extractor={provider_name}, "
+                        f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
+                        f"cookies_configured={cookies_configured}, "
+                        f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
+                        f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
+                        "extractor_status=EXTRACTION_FAILURE"
                     )
+                    cmd_without_cookies = []
+                    skip_next = False
+                    for arg in command:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if arg == "--cookies":
+                            skip_next = True
+                            continue
+                        cmd_without_cookies.append(arg)
+                    result = run_ytdlp(cmd_without_cookies)
+
                 authentication_failure = (
                     result.returncode != 0
                     and provider is not None
                     and provider.platform in {VideoPlatform.FACEBOOK, VideoPlatform.YOUTUBE}
-                    and self._requires_facebook_authentication(initial_reason)
+                    and self._requires_facebook_authentication(result.stderr or result.stdout or "")
                 )
                 if authentication_failure and cookies_file and not cookies_applied:
                     attempt_number = 2
                     cookies_applied = True
                     log_download(
                         "Retrying download with configured cookies: "
-                        f"video_code={video['video_code']}, platform={provider_name}, "
-                        f"yt_dlp={yt_dlp_ver}, cookies_configured={cookies_configured}, "
-                        f"cookies_file_found={cookies_file_found}, cookies_applied={cookies_applied}, "
-                        f"attempt_number={attempt_number}"
+                        f"stage=retry_authenticated, video_code={video['video_code']}, platform={provider_name}, "
+                        f"video_id={external_id}, extractor={provider_name}, "
+                        f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
+                        f"cookies_configured={cookies_configured}, "
+                        f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
+                        f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
+                        "auth_status=AUTH_FAILURE_CONFIRMED"
                     )
                     cookie_command = [
                         *command[:-1], "--cookies", cookies_file, command[-1]
@@ -334,6 +357,26 @@ class DownloadService:
                 if result.returncode != 0:
                     reason = (result.stderr or result.stdout or "Không rõ nguyên nhân").strip()
                     category, retryable = classify_download_error(reason)
+                    authentication_failure = (
+                        provider is not None
+                        and provider.platform in {VideoPlatform.FACEBOOK, VideoPlatform.YOUTUBE}
+                        and self._requires_facebook_authentication(reason)
+                    )
+                    is_facebook_extractor_error = (
+                        provider is not None
+                        and provider.platform == VideoPlatform.FACEBOOK
+                        and self._is_facebook_extractor_failure(reason)
+                    )
+                    auth_status = "AUTH_FAILURE_CONFIRMED" if authentication_failure else "NONE"
+                    extractor_status = "EXTRACTION_FAILURE" if is_facebook_extractor_error else ""
+                    network_status = "NETWORK_FAILURE" if category == "network" else ""
+                    redirect_domain = ""
+
+                    if is_facebook_extractor_error and not authentication_failure:
+                        if self._facebook_redirects_to_login(f"https://m.facebook.com/watch/?v={external_id}&_rdr"):
+                            auth_status = "AUTH_FAILURE_UNCONFIRMED"
+                            redirect_domain = "m.facebook.com"
+
                     cookie_hint = ""
                     if cookies_configured and not cookies_file_found:
                         cookie_hint = " (File cookies đã cấu hình không tồn tại trên hệ thống; hãy kiểm tra lại trong Cài đặt → Xác thực tải video.)"
@@ -344,10 +387,12 @@ class DownloadService:
                         if category == "private_access_denied":
                             if cookies_applied:
                                 log_download(
-                                    f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                                    f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                                    f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                                     f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                                    f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                                    "error_category=private_access_denied"
+                                    f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                                    f"attempt_number={attempt_number}, error_category=private_access_denied, "
+                                    "auth_status=AUTH_FAILURE_CONFIRMED"
                                 )
                                 raise DownloadError(
                                     "Video YouTube này ở chế độ Riêng tư (Private) và tài khoản trong file cookies hiện tại "
@@ -358,10 +403,12 @@ class DownloadService:
                                     retryable=False,
                                 )
                             log_download(
-                                f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                                f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                                f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                                 f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                                f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                                "error_category=authentication"
+                                f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                                f"attempt_number={attempt_number}, error_category=authentication, "
+                                "auth_status=AUTH_FAILURE_CONFIRMED"
                             )
                             raise DownloadError(
                                 "Video YouTube này ở chế độ Riêng tư (Private) và yêu cầu đăng nhập. "
@@ -372,10 +419,11 @@ class DownloadService:
                             )
                         if category == "forbidden":
                             log_download(
-                                f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                                f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                                f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                                 f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                                f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                                "error_category=forbidden"
+                                f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                                f"attempt_number={attempt_number}, error_category=forbidden"
                             )
                             raise DownloadError(
                                 "YouTube từ chối tải media (HTTP 403). Hãy kiểm tra phiên/thiết lập hợp lệ hoặc thử lại sau; ứng dụng không vượt qua cơ chế hạn chế truy cập."
@@ -385,10 +433,12 @@ class DownloadService:
                             )
                         if authentication_failure or category == "authentication":
                             log_download(
-                                f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                                f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                                f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                                 f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                                f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                                "error_category=authentication"
+                                f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                                f"attempt_number={attempt_number}, error_category=authentication, "
+                                "auth_status=AUTH_FAILURE_CONFIRMED"
                             )
                             raise DownloadError(
                                 "YouTube yêu cầu xác thực hoặc đang chặn yêu cầu từ môi trường này. "
@@ -401,16 +451,27 @@ class DownloadService:
 
                     if authentication_failure:
                         log_download(
-                            f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                            f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                            f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                             f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                            f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                            "error_category=FACEBOOK_AUTH_REQUIRED"
+                            f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                            f"attempt_number={attempt_number}, error_category=FACEBOOK_AUTH_REQUIRED, "
+                            "auth_status=AUTH_FAILURE_CONFIRMED"
                         )
+                        if cookies_applied:
+                            msg = (
+                                "Video yêu cầu đăng nhập Facebook hoặc tài khoản hiện tại không có quyền truy cập video này "
+                                "(ví dụ: nội dung giới hạn đối tượng/độ tuổi hoặc phiên đăng nhập đã hết hạn). "
+                                f"Hãy kiểm tra lại file cookies trong Cài đặt → Xác thực tải video.{cookie_hint} ({reason[-300:]})"
+                            )
+                        else:
+                            msg = (
+                                "Video yêu cầu đăng nhập Facebook (ví dụ: nội dung tài trợ/affiliate hoặc giới hạn độ tuổi) "
+                                "hoặc không khả dụng ở chế độ khách. Hãy cấu hình file cookies do bạn chủ động xuất "
+                                f"trong Cài đặt → Xác thực tải video rồi thử lại.{cookie_hint} ({reason[-300:]})"
+                            )
                         raise DownloadError(
-                            "Video yêu cầu đăng nhập Facebook (ví dụ: nội dung tài trợ/affiliate hoặc giới hạn độ tuổi) "
-                            "hoặc không khả dụng ở chế độ khách. Hãy cung cấp file cookies.txt do bạn chủ động xuất "
-                            "tại ~/.video-downloader-facebook/cookies.txt rồi thử lại. "
-                            f"Ứng dụng không tự động đọc cookie trình duyệt.{cookie_hint} ({reason[-300:]})",
+                            msg,
                             category="FACEBOOK_AUTH_REQUIRED",
                             retryable=False,
                         )
@@ -425,11 +486,19 @@ class DownloadService:
                             "forbidden": "FACEBOOK_DOWNLOAD_FAILED",
                             "blocked": "FACEBOOK_DOWNLOAD_FAILED",
                         }.get(category, category)
+                    diagnostic_extra = (
+                        f", auth_status={auth_status}"
+                        + (f", network_status={network_status}" if network_status else "")
+                        + (f", extractor_status={extractor_status}" if extractor_status else "")
+                        + (f", redirect_domain={redirect_domain}" if redirect_domain else "")
+                    )
                     log_download(
-                        f"Download error diagnostic: platform={provider_name}, yt_dlp={yt_dlp_ver}, "
+                        f"Download error diagnostic: stage=error, platform={provider_name}, video_id={external_id}, "
+                        f"extractor={provider_name}, yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
                         f"cookies_configured={cookies_configured}, cookies_file_found={cookies_file_found}, "
-                        f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                        f"error_category={category}"
+                        f"cookies_valid={cookies_valid}, cookies_applied={cookies_applied}, "
+                        f"attempt_number={attempt_number}, error_category={category}"
+                        + diagnostic_extra
                     )
                     raise DownloadError(
                         "yt-dlp thất bại: " + reason[-600:],
@@ -719,12 +788,14 @@ class DownloadService:
                     "cookies_file_found": found,
                     "cookies_valid": False,
                     "cookies_file": None,
+                    "cookie_status": "COOKIE_FILE_UNAVAILABLE",
                 }
             return {
                 "cookies_configured": True,
                 "cookies_file_found": True,
                 "cookies_valid": True,
                 "cookies_file": str(Path(resolved).resolve()),
+                "cookie_status": "COOKIE_CONFIGURED",
             }
         if raw_configured:
             found = Path(raw_configured).is_file()
@@ -734,12 +805,14 @@ class DownloadService:
                 "cookies_file_found": found,
                 "cookies_valid": valid,
                 "cookies_file": None,
+                "cookie_status": "COOKIE_CONFIGURED" if valid else "COOKIE_FILE_UNAVAILABLE",
             }
         return {
             "cookies_configured": False,
             "cookies_file_found": False,
             "cookies_valid": False,
             "cookies_file": None,
+            "cookie_status": "COOKIE_NOT_CONFIGURED",
         }
 
     @staticmethod

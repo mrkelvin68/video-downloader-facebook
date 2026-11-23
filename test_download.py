@@ -157,7 +157,7 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(error.exception.category, "FACEBOOK_EXTRACTOR_FAILED")
         self.assertFalse(error.exception.retryable)
 
-    def test_cannot_parse_data_with_login_redirect_reports_auth_without_retry(self):
+    def test_cannot_parse_data_with_login_redirect_is_extractor_failure_not_auth(self):
         calls = []
 
         def runner(command, **kwargs):
@@ -175,12 +175,84 @@ class DownloadTests(unittest.TestCase):
             )
 
         service = DownloadService(self.db, runner=runner)
-        with patch.object(service, "_facebook_redirects_to_login", return_value=True):
+        with patch.object(service, "_find_cookies_file", return_value=None), patch.object(
+            service, "_facebook_redirects_to_login", return_value=True
+        ):
             with self.assertRaises(DownloadError) as error:
                 service.download(self.project, self.video["id"])
-        self.assertEqual(error.exception.category, "FACEBOOK_AUTH_REQUIRED")
+        self.assertEqual(error.exception.category, "FACEBOOK_EXTRACTOR_FAILED")
         self.assertFalse(error.exception.retryable)
         self.assertEqual(len(calls), 1)
+
+    def test_facebook_cookies_extractor_failure_retries_without_cookies_and_succeeds(self):
+        calls = []
+        cookies_path = self.root / "cookies.txt"
+        cookies_path.write_text("# Netscape HTTP Cookie File\nfacebook.com\tTRUE\t/\tTRUE\t0\tc_user\t12345\n", encoding="utf-8")
+
+        def runner(command, **kwargs):
+            if "-show_streams" in command:
+                return SimpleNamespace(
+                    returncode=0,
+                    stderr="",
+                    stdout='{"streams":[{"codec_type":"video"}],"format":{"duration":"1.0"}}',
+                )
+            calls.append(list(command))
+            if "--cookies" in command:
+                return SimpleNamespace(
+                    returncode=1,
+                    stderr="ERROR: [facebook] 1099338733087935: Cannot parse data",
+                    stdout="",
+                )
+            template = command[command.index("-o") + 1]
+            output = Path(template.replace("%(ext)s", "mp4"))
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"mock mp4 data")
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+        service = DownloadService(self.db, runner=runner)
+        with patch.object(service, "_find_cookies_file", return_value=str(cookies_path)):
+            out, _ = service.download(self.project, self.video["id"])
+        self.assertTrue(out.is_file())
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--cookies", calls[0])
+        self.assertNotIn("--cookies", calls[1])
+
+    def test_facebook_network_error_is_retryable_and_not_classified_as_auth(self):
+        runner = lambda *a, **k: SimpleNamespace(
+            returncode=1,
+            stderr="ERROR: Unable to download webpage: Connection reset by peer",
+            stdout="",
+        )
+        service = DownloadService(self.db, runner=runner)
+        with self.assertRaises(DownloadError) as error:
+            service.download(self.project, self.video["id"])
+        self.assertEqual(error.exception.category, "FACEBOOK_NETWORK_ERROR")
+        self.assertTrue(error.exception.retryable)
+
+    def test_facebook_cookie_file_missing_or_unreadable_marked_unavailable(self):
+        nonexistent = str(self.root / "nonexistent_cookies.txt")
+        service = DownloadService(self.db, runner=self._runner)
+        with patch.dict("os.environ", {"YTDLP_FACEBOOK_COOKIES_FILE": nonexistent}, clear=False):
+            state = service._resolve_cookie_state(platform="facebook")
+            self.assertTrue(state["cookies_configured"])
+            self.assertFalse(state["cookies_file_found"])
+            self.assertEqual(state["cookie_status"], "COOKIE_FILE_UNAVAILABLE")
+            self.assertIsNone(state["cookies_file"])
+
+    def test_facebook_logs_do_not_contain_cookie_contents_or_tokens(self):
+        secret_token = "SUPER_SECRET_SESSION_TOKEN_XYZ123"
+        cookies_path = self.root / "cookies.txt"
+        cookies_path.write_text(
+            f"# Netscape HTTP Cookie File\n.facebook.com\tTRUE\t/\tTRUE\t0\txs\t{secret_token}\n",
+            encoding="utf-8",
+        )
+        captured_logs = []
+        with patch("app.services.download_service.log_download", side_effect=captured_logs.append):
+            service = DownloadService(self.db, runner=self._runner)
+            with patch.object(service, "_find_cookies_file", return_value=str(cookies_path)):
+                service.download(self.project, self.video["id"])
+        for log_entry in captured_logs:
+            self.assertNotIn(secret_token, log_entry)
 
     def test_facebook_auth_failure_does_not_read_browser_cookies(self):
         calls = []
