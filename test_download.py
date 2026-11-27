@@ -499,6 +499,47 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(err_403.exception.category, "forbidden")
         self.assertFalse(err_403.exception.retryable)
 
+    def test_youtube_sabr_cookie_failure_retries_without_cookies_and_succeeds(self):
+        cookies_path = self.root / "yt_sabr_cookies.txt"
+        cookies_path.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsabr_val\n", encoding="utf-8")
+        self.db.connection.execute(
+            "UPDATE videos SET source_url=? WHERE id=?",
+            ("https://www.youtube.com/watch?v=klzNdU1zhcg", self.video["id"]),
+        )
+        self.db.connection.commit()
+
+        sabr_error = (
+            "WARNING: [youtube] klzNdU1zhcg: Some web_embedded client https formats have been skipped as they are missing a URL. "
+            "YouTube may have enabled the SABR-only streaming experiment for your account. See https://github.com/yt-dlp/yt-dlp/issues/12482 for more details\n"
+            "WARNING: Only images are available for download. use --list-formats to see them\n"
+            "ERROR: [youtube] klzNdU1zhcg: Requested format is not available. Use --list-formats for a list of available formats\n"
+        )
+
+        calls: list[list[str]] = []
+
+        def runner_sabr_then_success(command, **kwargs):
+            calls.append(list(command))
+            if len(calls) == 1:
+                return SimpleNamespace(returncode=1, stderr=sabr_error, stdout="")
+            # Attempt 2: write target file
+            out_idx = command.index("-o")
+            out_pattern = command[out_idx + 1]
+            out_file = Path(out_pattern.replace(".%(ext)s", ".mp4"))
+            out_file.write_bytes(b"mp4-content")
+            info_file = Path(out_pattern.replace(".%(ext)s", ".info.json"))
+            info_file.write_text("{}", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+        with patch.dict("os.environ", {"YTDLP_YOUTUBE_COOKIES_FILE": str(cookies_path)}, clear=False):
+            with patch.object(DownloadService, "_validate_media", return_value=None):
+                video_res, thumb = DownloadService(self.db, runner=runner_sabr_then_success).download(
+                    self.project, self.video["id"]
+                )
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--cookies", calls[0])
+        self.assertNotIn("--cookies", calls[1])
+        self.assertTrue(Path(video_res).is_file())
+
     def test_download_worker_uses_same_youtube_cookie_settings_and_keeps_fb_instagram_behavior(self):
         from app.services.download_queue_service import DownloadQueueService
         from app.ui.download_worker import DownloadWorker

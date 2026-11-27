@@ -226,6 +226,7 @@ class DownloadService:
                     "-f", "bv*+ba/b", "--merge-output-format", "mp4", "--remux-video", "mp4",
                 ]
                 cookies_applied = False
+                cookies_attempted = False
                 if provider is not None and provider.platform == VideoPlatform.YOUTUBE:
                     js_runtime = self._find_javascript_runtime()
                     if js_runtime:
@@ -237,6 +238,7 @@ class DownloadService:
                     if cookies_file:
                         command.extend(["--cookies", cookies_file])
                         cookies_applied = True
+                        cookies_attempted = True
                 if progress_callback is None:
                     command.append("--no-progress")
                 else:
@@ -306,19 +308,37 @@ class DownloadService:
                     and provider.platform == VideoPlatform.FACEBOOK
                     and self._is_facebook_extractor_failure(initial_reason)
                 )
-                if facebook_extractor_failure and cookies_applied:
+                youtube_cookie_failure = (
+                    result.returncode != 0
+                    and provider is not None
+                    and provider.platform == VideoPlatform.YOUTUBE
+                    and self._is_youtube_cookie_streaming_failure(initial_reason)
+                )
+                if (facebook_extractor_failure or youtube_cookie_failure) and cookies_applied:
                     attempt_number = 2
                     cookies_applied = False
-                    log_download(
-                        "Retrying Facebook download without cookies (extractor failure on authenticated attempt): "
-                        f"stage=retry_fallback, video_code={video['video_code']}, platform={provider_name}, "
-                        f"video_id={external_id}, extractor={provider_name}, "
-                        f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
-                        f"cookies_configured={cookies_configured}, "
-                        f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
-                        f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
-                        "extractor_status=EXTRACTION_FAILURE"
-                    )
+                    if facebook_extractor_failure:
+                        log_download(
+                            "Retrying Facebook download without cookies (extractor failure on authenticated attempt): "
+                            f"stage=retry_fallback, video_code={video['video_code']}, platform={provider_name}, "
+                            f"video_id={external_id}, extractor={provider_name}, "
+                            f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
+                            f"cookies_configured={cookies_configured}, "
+                            f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
+                            f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
+                            "extractor_status=EXTRACTION_FAILURE"
+                        )
+                    else:
+                        log_download(
+                            "Retrying YouTube download without cookies (SABR or format restriction on authenticated attempt): "
+                            f"stage=retry_fallback, video_code={video['video_code']}, platform={provider_name}, "
+                            f"video_id={external_id}, extractor={provider_name}, "
+                            f"yt_dlp={yt_dlp_ver}, cookie_status={cookie_status}, "
+                            f"cookies_configured={cookies_configured}, "
+                            f"cookies_file_found={cookies_file_found}, cookies_valid={cookies_valid}, "
+                            f"cookies_applied={cookies_applied}, attempt_number={attempt_number}, "
+                            "streaming_status=SABR_FORMAT_RESTRICTION"
+                        )
                     cmd_without_cookies = []
                     skip_next = False
                     for arg in command:
@@ -337,9 +357,10 @@ class DownloadService:
                     and provider.platform in {VideoPlatform.FACEBOOK, VideoPlatform.YOUTUBE}
                     and self._requires_facebook_authentication(result.stderr or result.stdout or "")
                 )
-                if authentication_failure and cookies_file and not cookies_applied:
+                if authentication_failure and cookies_file and not cookies_attempted:
                     attempt_number = 2
                     cookies_applied = True
+                    cookies_attempted = True
                     log_download(
                         "Retrying download with configured cookies: "
                         f"stage=retry_authenticated, video_code={video['video_code']}, platform={provider_name}, "
@@ -836,6 +857,22 @@ class DownloadService:
         return any(
             marker in normalized
             for marker in ("cannot parse data", "no video formats found")
+        )
+
+    @staticmethod
+    def _is_youtube_cookie_streaming_failure(output: str) -> bool:
+        normalized = output.casefold()
+        if "private video" in normalized or "this video is private" in normalized:
+            return False
+        return any(
+            marker in normalized
+            for marker in (
+                "sabr-only streaming experiment",
+                "only images are available for download",
+                "requested format is not available",
+                "formats have been skipped as they are missing a url",
+                "no video formats found",
+            )
         )
 
     @staticmethod
