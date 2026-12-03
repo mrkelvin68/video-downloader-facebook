@@ -2200,7 +2200,7 @@ class MainWindow(QMainWindow):
 
     def _launch_queue_worker(self, job) -> None:
         job_id = job["job_id"]
-        worker = DownloadWorker(self.database.path, job_id, None)
+        worker = DownloadWorker(self.database.path, job_id, self)
         self.queue_workers[job_id] = worker
         try:
             self._queue_video_ids[job_id] = job["video_id"]
@@ -2209,8 +2209,6 @@ class MainWindow(QMainWindow):
         self.queue_error = None
         worker.progress.connect(self._queue_progress)
         worker.jobFinished.connect(self._queue_job_finished)
-        if hasattr(worker, "deleteLater"):
-            worker.finished.connect(worker.deleteLater)
         worker.finished.connect(
             lambda active_worker=worker: self._queue_thread_finished(active_worker)
         )
@@ -2259,6 +2257,9 @@ class MainWindow(QMainWindow):
         self.queue_page.table.queue_model.update_progress(
             job_id, percent, downloaded, total, speed, eta
         )
+        # Keep the project video table in sync with the queue page while a
+        # worker is active; it otherwise only refreshed after the job ended.
+        self._refresh_project_videos()
         code = self._queue_codes.get(job_id, job_id)
         rate = f"{speed / 1024 / 1024:.1f} MB/s" if speed else "—"
         remaining = f" · còn {eta}s" if eta is not None else ""
@@ -2267,9 +2268,7 @@ class MainWindow(QMainWindow):
         self.detail_page.queue_status.setText(status)
         video_id = self._queue_video_ids.get(job_id)
         if video_id and hasattr(self.detail_page.video_table, "update_video_progress"):
-            self.detail_page.video_table.update_video_progress(
-                video_id, percent, total_bytes=total, downloaded_bytes=downloaded
-            )
+            self.detail_page.video_table.update_video_progress(video_id, percent)
         self._update_queue_stats()
 
     def _run_pending_deletions(self) -> bool:
