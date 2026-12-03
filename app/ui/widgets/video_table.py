@@ -354,16 +354,29 @@ class VideoTableModel(QAbstractTableModel):
         return True
 
     def update_video_progress(
-        self, video_id: str, progress: float, status: str = "downloading"
+        self,
+        video_id: str,
+        progress: float,
+        status: str = "downloading",
+        total_bytes: int | None = None,
+        downloaded_bytes: int | None = None,
     ) -> None:
         for row, video in enumerate(self._videos):
             if self._video_key(video, row) == str(video_id):
                 if isinstance(video, dict):
                     video["queue_status"] = status
                     video["queue_progress"] = progress
+                    if total_bytes is not None:
+                        video["queue_total_bytes"] = total_bytes
+                    if downloaded_bytes is not None:
+                        video["queue_downloaded_bytes"] = downloaded_bytes
                 elif hasattr(video, "__dict__"):
                     setattr(video, "queue_status", status)
                     setattr(video, "queue_progress", progress)
+                    if total_bytes is not None:
+                        setattr(video, "queue_total_bytes", total_bytes)
+                    if downloaded_bytes is not None:
+                        setattr(video, "queue_downloaded_bytes", downloaded_bytes)
                 index_5 = self.index(row, 5)
                 index_6 = self.index(row, 6)
                 self.dataChanged.emit(
@@ -501,9 +514,16 @@ class VideoTable(QTableView):
         self.video_model.set_videos(videos)
 
     def update_video_progress(
-        self, video_id: str, progress: float, status: str = "downloading"
+        self,
+        video_id: str,
+        progress: float,
+        status: str = "downloading",
+        total_bytes: int | None = None,
+        downloaded_bytes: int | None = None,
     ) -> None:
-        self.video_model.update_video_progress(video_id, progress, status)
+        self.video_model.update_video_progress(
+            video_id, progress, status, total_bytes, downloaded_bytes
+        )
 
     def set_status_filter(self, value: str) -> None:
         self.video_model.set_status_filter(value)
